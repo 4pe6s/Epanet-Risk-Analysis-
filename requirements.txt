@@ -4,3 +4,4 @@ numpy
 matplotlib
 networkx
 wntr
+six==1.17.0
