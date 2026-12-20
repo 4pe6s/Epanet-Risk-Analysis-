@@ -116,7 +116,7 @@ def expected_demand(model, time, names):
         time + offset, multiplier=multiplier) for n in names}, dtype=float)
 
 
-def assess_outage(path, folder, label, closed_pipes, time, names, q0, p0, p_min):
+def assess_outage(path, folder, label, closed_pipes, time, names, q0, p0, p_min, baseline_flow):
     """Simulate one fresh model with every selected pipe closed together."""
     if not closed_pipes or len(set(closed_pipes)) != len(closed_pipes):
         raise ValueError('Select one or more distinct pipes.')
@@ -152,7 +152,11 @@ def assess_outage(path, folder, label, closed_pipes, time, names, q0, p0, p_min)
         'Unmet Demand (L/s)': unmet.values,
         'Demand Met (%)': (100 * fraction).where(q0 > 0).values,
     })
+    nodes['Service Status'] = classify_junctions(nodes)
+    pipe_table = pipe_diagnostics(model, out, time, selected, baseline_flow)
     result = {
+        'No_Flow_Pipes': ', '.join(pipe_table.loc[pipe_table['No Flow'], 'Pipe ID']),
+        'No_Service_Nodes': ', '.join(nodes.loc[nodes['Service Status'] == 'No service', 'Node ID']),
         'Satisfied_Demand (LPS)': float(qn.sum()),
         'Demand_Met_Ratio (%)': displayed,
         'Risk_Index': risk_index(ratio),
@@ -160,11 +164,208 @@ def assess_outage(path, folder, label, closed_pipes, time, names, q0, p0, p_min)
         'Unmet Demand Nodes': ', '.join(unmet.index[unmet > 1e-8]),
         'Status': 'OK',
     }
-    return result, nodes
+    return result, nodes, pipe_table
 
 
 def csv_bytes(df):
     return df.to_csv(index=False).encode('utf-8-sig')
+
+
+FLOW_TOL_LPS = 0.01
+DEMAND_TOL_LPS = 1e-8
+
+
+def pipe_diagnostics(model, out, time, closed_pipes, baseline_flow):
+    """Use signed EPANET link flow (m³/s internally); report L/s."""
+    ids = list(model.pipe_name_list)
+    flow = 1000 * vector(out.link['flowrate'], time, ids)
+    status = vector(out.link['status'], time, ids)
+    records = []
+    for name in ids:
+        pipe = model.get_link(name)
+        q = float(flow[name])
+        closed = bool(status[name] == 0)
+        zero = abs(q) <= FLOW_TOL_LPS
+        if closed and not zero:
+            raise ValueError(f'Closed pipe {name} has inconsistent nonzero flow.')
+        kind = ('Selected closure' if name in closed_pipes else
+                'Other closed pipe' if closed else
+                'Open — no flow' if zero else 'Flowing pipe')
+        records.append({
+            'Pipe ID': name, 'Start Node': pipe.start_node_name,
+            'End Node': pipe.end_node_name, 'Diameter (mm)': pipe.diameter * 1000,
+            'Length (m)': pipe.length, 'Baseline Flow (L/s)': float(baseline_flow[name]),
+            'Outage Flow (L/s)': q, 'Absolute Flow (L/s)': abs(q),
+            'No Flow': zero,
+            'New No Flow': bool(zero and abs(baseline_flow[name]) > FLOW_TOL_LPS),
+            'Pipe State': kind,
+        })
+    return pd.DataFrame(records)
+
+
+def classify_junctions(nodes):
+    q0 = nodes['Original Demand (L/s)']
+    qn = nodes['Serviceable Demand (L/s)']
+    return np.select(
+        [q0 <= 0, qn <= DEMAND_TOL_LPS, (q0 - qn) > DEMAND_TOL_LPS],
+        ['No assigned demand', 'No service', 'Partial service'],
+        default='Full service')
+
+
+def map_geometry(model):
+    ids = list(model.node_name_list)
+    coords = {}
+    try:
+        for name in ids:
+            x, y = model.get_node(name).coordinates
+            coords[name] = (float(x), float(y))
+        if not np.isfinite(list(coords.values())).all() or len(set(coords.values())) != len(ids):
+            raise ValueError('Missing or overlapping node coordinates')
+        return coords, False
+    except (TypeError, ValueError, AttributeError):
+        # Clearly labeled non-geographic fallback, never presented as actual layout.
+        return {n: (float(np.cos(a)), float(np.sin(a)))
+                for n, a in zip(ids, np.linspace(0, 2*np.pi, len(ids), endpoint=False))}, True
+
+
+def make_network_figure(model, nodes, pipe_table, show_labels):
+    import plotly.graph_objects as go
+    from html import escape
+
+    coords, schematic = map_geometry(model)
+    fig = go.Figure()
+    line_styles = {
+        'Flowing pipe': ('#1675B8', 3, 'solid'),
+        'Open — no flow': ('#DC2626', 4, 'solid'),
+        'Selected closure': ('#B91C1C', 5, 'dash'),
+        'Other closed pipe': ('#64748B', 3, 'dash'),
+    }
+    # Group by state: only a few traces, not a trace per pipe.
+    for state, (color, width, dash) in line_styles.items():
+        xx, yy, hover, mx, my, mh = [], [], [], [], [], []
+        for _, row in pipe_table[pipe_table['Pipe State'] == state].iterrows():
+            pipe = model.get_link(row['Pipe ID'])
+            start, end = coords[row['Start Node']], coords[row['End Node']]
+            raw_vertices = getattr(pipe, 'vertices', None)
+            vertices = [] if schematic or raw_vertices is None else list(raw_vertices)
+            points = [start] + [tuple(v) for v in vertices] + [end]
+            # Midpoint marker makes hovering over long pipes reliable.
+            lengths = [float(np.hypot(b[0]-a[0], b[1]-a[1])) for a,b in zip(points, points[1:])]
+            half = sum(lengths)/2
+            mid = points[0]
+            for a,b,length in zip(points, points[1:], lengths):
+                if length > 0 and half <= length:
+                    mid = (a[0]+(b[0]-a[0])*half/length, a[1]+(b[1]-a[1])*half/length)
+                    break
+                half -= length
+            info = (f"<b>Pipe {escape(str(row['Pipe ID']))}</b><br>{escape(state)}"
+                    f"<br>{escape(str(row['Start Node']))} → {escape(str(row['End Node']))}"
+                    f"<br>Before: {row['Baseline Flow (L/s)']:.3f} L/s"
+                    f"<br>After: {row['Outage Flow (L/s)']:.3f} L/s"
+                    f"<br>Diameter: {row['Diameter (mm)']:.1f} mm")
+            xx.extend([p[0] for p in points] + [None])
+            yy.extend([p[1] for p in points] + [None])
+            hover.extend([info]*len(points) + [None])
+            mx.append(mid[0]); my.append(mid[1]); mh.append(info)
+        if not xx:
+            continue
+        fig.add_trace(go.Scatter(x=xx, y=yy, mode='lines', name=state,
+                                 legendgroup=state, line=dict(color=color, width=width, dash=dash),
+                                 text=hover, hovertemplate='%{text}<extra></extra>'))
+        fig.add_trace(go.Scatter(x=mx,y=my,mode='markers',legendgroup=state,showlegend=False,
+                                 marker=dict(size=9,color=color,opacity=0.12),text=mh,
+                                 hovertemplate='%{text}<extra></extra>'))
+    other_x, other_y = [], []
+    pipe_ids = set(model.pipe_name_list)
+    for name, link in model.links():
+        if name in pipe_ids:
+            continue
+        a, b = coords[link.start_node_name], coords[link.end_node_name]
+        other_x.extend([a[0],b[0],None]); other_y.extend([a[1],b[1],None])
+    if other_x:
+        fig.add_trace(go.Scatter(x=other_x,y=other_y,mode='lines',name='Pump / valve',
+                                 line=dict(color='#64748B',width=2,dash='dot'),hoverinfo='skip'))
+    node_styles = {
+        'Full service': ('#16A34A','circle'),
+        'Partial service': ('#F59E0B','circle'),
+        'No service': ('#DC2626','circle-x'),
+        'No assigned demand': ('#94A3B8','circle-open'),
+    }
+    for state,(color,symbol) in node_styles.items():
+        group = nodes[nodes['Service Status'] == state]
+        if group.empty:
+            continue
+        points = [coords[n] for n in group['Node ID']]
+        info = [f"<b>Junction {escape(str(r['Node ID']))}</b><br>{escape(state)}"
+                f"<br>Pressure: {r['Outage Pressure (m)']:.2f} m"
+                f"<br>Demand: {r['Original Demand (L/s)']:.3f} L/s"
+                f"<br>Estimated supplied: {r['Serviceable Demand (L/s)']:.3f} L/s"
+                f"<br>Unmet: {r['Unmet Demand (L/s)']:.3f} L/s"
+                for _,r in group.iterrows()]
+        fig.add_trace(go.Scatter(x=[p[0] for p in points],y=[p[1] for p in points],
+                                 mode='markers+text' if show_labels else 'markers',
+                                 name=state,marker=dict(color=color,size=12,symbol=symbol,
+                                                        line=dict(color='white',width=1)),
+                                 text=group['Node ID'].map(str),textposition='top center',
+                                 customdata=info,hovertemplate='%{customdata}<extra></extra>'))
+    for label, ids, symbol in [('Reservoir', model.reservoir_name_list,'diamond'),
+                               ('Tank', model.tank_name_list,'square')]:
+        if ids:
+            fig.add_trace(go.Scatter(x=[coords[n][0] for n in ids],y=[coords[n][1] for n in ids],
+                                     mode='markers+text' if show_labels else 'markers',
+                                     name=label,marker=dict(size=14,color='#334155',symbol=symbol),
+                                     text=list(ids),textposition='top center',
+                                     hovertemplate=label+' %{text}<extra></extra>'))
+    fig.update_layout(height=610,dragmode='pan',hovermode='closest',template='plotly_white',
+                      margin=dict(l=10,r=10,b=10,t=10),
+                      legend=dict(orientation='h',yanchor='bottom',y=1.02,x=0),
+                      xaxis=dict(showgrid=False,visible=False),
+                      yaxis=dict(showgrid=False,visible=False,scaleanchor='x',scaleratio=1))
+    return fig, schematic
+
+
+def render_outage_map(model, nodes, pipes, prefix):
+    st.subheader('Interactive Outage Map')
+    no_flow = pipes[pipes['No Flow']]
+    no_service = nodes[nodes['Service Status'] == 'No service']
+    partial = nodes[nodes['Service Status'] == 'Partial service']
+    mc = st.columns(4)
+    mc[0].metric('Pipes with no flow', len(no_flow))
+    mc[1].metric('New no-flow pipes', int(pipes['New No Flow'].sum()))
+    mc[2].metric('No-service junctions', len(no_service))
+    mc[3].metric('Partial-service junctions', len(partial))
+    st.caption(f'No pipe flow: |Q| ≤ {FLOW_TOL_LPS:g} L/s (numerical tolerance; includes closed pipes). '
+               'Junction service is estimated from pressure and assigned demand, not DDA reported demand. '
+               'A zero-demand junction is not classified as an outage.')
+    show_labels = st.checkbox('Show node IDs', value=True, key=prefix+'_labels')
+    map_ready = False
+    try:
+        fig, schematic = make_network_figure(model, nodes, pipes, show_labels)
+        if schematic:
+            st.warning('Node coordinates are missing or overlap. Showing a schematic layout, not the original map.')
+        st.plotly_chart(fig, use_container_width=True, key=prefix+'_map',
+                        config={'scrollZoom': True, 'displaylogo': False})
+        map_ready = True
+    except ImportError:
+        st.warning('Install plotly to enable the interactive map. Diagnostic tables remain available.')
+    if map_ready:
+        st.caption('Hover over pipes or junctions for results; scroll to zoom, drag to pan, click legend items to filter.')
+    st.markdown('**Pipes with no flow**')
+    if no_flow.empty:
+        st.success('No zero-flow pipes in this scenario.')
+    else:
+        st.dataframe(no_flow.round(3), use_container_width=True)
+    st.markdown('**Demand junctions with no estimated supply**')
+    if no_service.empty:
+        st.success('No demand junctions have zero estimated supply.')
+    else:
+        st.dataframe(no_service.round(3), use_container_width=True)
+    with st.expander('Partially supplied junctions'):
+        st.dataframe(partial.round(3), use_container_width=True)
+    with st.expander('All pipe flow results'):
+        st.dataframe(pipes.round(3), use_container_width=True)
+    st.download_button('Download pipe flow results (CSV)',csv_bytes(pipes),
+                       'pipe_flow_results.csv',key=prefix+'_export_pipes')
 
 
 st.divider()
@@ -209,9 +410,10 @@ try:
         h0 = vector(baseline.node['head'], time, names)
         s0 = q0 * service_fraction(p0, p_min)
         baseline_status = baseline.link['status'].loc[time, pipes]
+        baseline_flow = 1000 * vector(baseline.link['flowrate'], time, pipes)
         eligible = [p for p in pipes if baseline_status[p] > 0]
         skipped = [p for p in pipes if p not in eligible]
-        signature = (key, float(p_min), int(time))
+        signature = (key, float(p_min), int(time), "outage-map-v1")
         if st.session_state.get('analysis_signature') != signature:
             st.session_state.pop('analysis', None)
             st.session_state.pop('multi_analysis', None)
@@ -236,34 +438,37 @@ try:
         with tab2:
             st.subheader('Independent Single-Pipe Isolation')
             if st.button('Run Pipe Failure Analysis', type='primary', disabled=not eligible):
-                rows, details = [], {}
+                rows, details, pipe_details = [], {}, {}
                 progress = st.progress(0)
                 status = st.empty()
                 for i, pipe in enumerate(eligible):
                     status.text(f'Analyzing {pipe} ({i+1}/{len(eligible)})')
                     try:
-                        result, nodes = assess_outage(path, folder, f'outage_{i}', [pipe],
-                                                      time, names, q0, p0, p_min)
+                        result, nodes, pipe_table = assess_outage(path, folder, f'outage_{i}', [pipe],
+                                                      time, names, q0, p0, p_min, baseline_flow)
                         details[pipe] = nodes
+                        pipe_details[pipe] = pipe_table
                         rows.append({'Closed_Pipe': pipe, **result})
                     except Exception as exc:
                         rows.append({'Closed_Pipe': pipe, 'Satisfied_Demand (LPS)': np.nan, 'Demand_Met_Ratio (%)': np.nan, 'Risk_Index': None, 'Status': f'Not assessed: {exc}'})
                     progress.progress((i+1)/len(eligible))
                 status.empty()
-                st.session_state['analysis'] = (pd.DataFrame(rows), details)
+                st.session_state['analysis'] = (pd.DataFrame(rows), details, pipe_details)
             analysis = st.session_state.get('analysis')
             if analysis is not None:
-                df, details = analysis
+                df, details, pipe_details = analysis
                 failed = int((df['Status'] != 'OK').sum())
                 if failed: st.warning(f'{failed} scenario(s) could not be assessed; no risk score assigned.')
                 else: st.success('All eligible isolation scenarios completed.')
                 st.dataframe(df.round(3), use_container_width=True)
+                st.caption('Open Node & Pressure Diagnostics to view the interactive map for any successful single-pipe outage.')
                 st.download_button('Download scenario results (CSV)', csv_bytes(df), 'pipe_risk_results.csv')
         with tab3:
             st.subheader('Node Diagnostics')
             if analysis is not None and analysis[1]:
                 details = analysis[1]
                 selected = st.selectbox('Closed pipe', list(details))
+                render_outage_map(wn, details[selected], analysis[2][selected], 'single')
                 st.dataframe(details[selected].round(3), use_container_width=True)
                 all_nodes = pd.concat([d.assign(Closed_Pipe=p) for p,d in details.items()], ignore_index=True)
                 st.download_button('Download all node results (CSV)', csv_bytes(all_nodes), 'node_diagnostics.csv')
@@ -300,16 +505,16 @@ try:
                 st.session_state.pop('multi_analysis', None)
                 with st.spinner('Simulating all selected pipe closures together...'):
                     try:
-                        result, nodes = assess_outage(
+                        result, nodes, pipe_table = assess_outage(
                             path, folder, 'combined_outage', combination,
-                            time, names, q0, p0, p_min)
-                        st.session_state['multi_analysis'] = (combination, result, nodes)
+                            time, names, q0, p0, p_min, baseline_flow)
+                        st.session_state['multi_analysis'] = (combination, result, nodes, pipe_table)
                     except Exception as exc:
                         st.session_state['multi_analysis'] = (
-                            combination, {'Status': f'Not assessed: {exc}'}, None)
+                            combination, {'Status': f'Not assessed: {exc}'}, None, None)
             multi = st.session_state.get('multi_analysis')
             if multi is not None and multi[0] == combination:
-                closed, result, nodes = multi
+                closed, result, nodes, pipe_table = multi
                 if result['Status'] != 'OK':
                     st.error(result['Status'])
                     st.caption('No risk score was assigned to this failed simulation.')
@@ -330,6 +535,7 @@ try:
                                  f"{nodes['Outage Pressure (m)'].min():.2f} m")
                     st.caption('Risk Index classifies the combined scenario, not each individual pipe. '
                                'The same pressure threshold and serviceability equation are used.')
+                    render_outage_map(wn, nodes, pipe_table, 'multi')
                     st.subheader('Combined Outage — Node Diagnostics')
                     st.dataframe(nodes.round(3), use_container_width=True)
                     st.subheader('Pressure Comparison')
